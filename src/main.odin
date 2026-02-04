@@ -2,26 +2,30 @@ package main
 
 import "core:c"
 import "core:fmt"
+import "core:os"
 import "core:strings"
+import "core:text/regex"
 import "core:time"
 import "core:unicode/utf8"
 
 import SDL "vendor:sdl2"
 import TTF "vendor:sdl2/ttf"
 
-DEFAULT_WINDOW_WIDTH :: 800
-DEFAULT_WINDOW_HEIGHT :: 600
+DEFAULT_WINDOW_WIDTH :: 1200
+DEFAULT_WINDOW_HEIGHT :: 800
 
 State :: struct {
-	window_width:       int,
-	window_height:      int,
-	font:               ^TTF.Font,
-	font_height:        i32,
-	buffer:             [dynamic][dynamic]rune,
-	cursor_x, cursor_y: i32,
+	window_width, window_height: i32,
+	viewport_x, viewport_y:      i32,
+	font:                        ^TTF.Font,
+	font_height:                 i32,
+	buffer:                      [dynamic][dynamic]rune,
+	cursor_x, cursor_y:          i32,
 }
 
-state_init :: proc(state: ^State) {
+state_init :: proc(state: ^State, window_width, window_height: i32) {
+	state.window_width = window_width
+	state.window_height = window_height
 	state.buffer = make([dynamic][dynamic]rune, 0)
 	append(&state.buffer, make([dynamic]rune, 0))
 }
@@ -35,13 +39,31 @@ state_open_font :: proc(state: ^State, path: cstring, size: int) -> bool {
 	return true
 }
 
+state_append_char :: proc(state: ^State, char: rune) {
+	line := &state.buffer[state.cursor_y]
+
+	if int(state.cursor_x) == len(line) {
+		append(line, char)
+	} else {
+		inject_at(line, state.cursor_x, char)
+	}
+	state.cursor_x += 1
+}
+
 main :: proc() {
+	state := State{}
+	state_init(&state, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
+
+	if SDL.Init(SDL.INIT_VIDEO) != 0 {
+		fmt.eprintln("failed to init SDL")
+	}
+
 	window := SDL.CreateWindow(
 		"Text editor",
-		SDL.WINDOWPOS_UNDEFINED,
-		SDL.WINDOWPOS_UNDEFINED,
-		DEFAULT_WINDOW_WIDTH,
-		DEFAULT_WINDOW_HEIGHT,
+		SDL.WINDOWPOS_CENTERED,
+		SDL.WINDOWPOS_CENTERED,
+		state.window_width,
+		state.window_height,
 		{.RESIZABLE},
 	)
 	if window == nil {
@@ -50,13 +72,15 @@ main :: proc() {
 	}
 	defer SDL.DestroyWindow(window)
 
+	renderer := SDL.CreateRenderer(window, -1, {})
+	if renderer == nil {
+		fmt.eprintln("failed to create renderer")
+		return
+	}
 	if TTF.Init() != 0 {
 		fmt.eprintln("failed to init ttf")
 		return
 	}
-
-	state := State{}
-	state_init(&state)
 
 	if !state_open_font(&state, "fonts/JetBrainsMono-Regular.ttf", 16) {
 		err := SDL.GetErrorString()
@@ -64,14 +88,7 @@ main :: proc() {
 		return
 	}
 
-	renderer := SDL.CreateRenderer(window, -1, {})
-	if renderer == nil {
-		fmt.eprintln("failed to create renderer")
-		return
-	}
-
 	render := true
-
 	loop: for {
 		// input
 
@@ -82,29 +99,33 @@ main :: proc() {
 
 			#partial switch event.type {
 			case .TEXTINPUT:
-				line: ^[dynamic]rune
-
-				if int(state.cursor_y) == len(state.buffer) {
-					append(&state.buffer, make([dynamic]rune, 0))
-					line = &state.buffer[state.cursor_y]
-				} else {
-					line = &state.buffer[state.cursor_y]
-				}
-
-				if int(state.cursor_x) == len(state.buffer[state.cursor_y]) {
-					append(line, rune(event.text.text[0]))
-				} else {
-					rest := line[state.cursor_x:]
-					line[state.cursor_x] = rune(event.text.text[0])
-					copy(line[state.cursor_x + 1:], rest)
-				}
-				state.cursor_x += 1
-
+				state_append_char(&state, rune(event.text.text[0]))
 				render = true
 			case .KEYDOWN:
 				#partial switch event.key.keysym.sym {
+				case .v:
+					if .LCTRL in event.key.keysym.mod {
+						if SDL.HasClipboardText() {
+							text := SDL.GetClipboardText()
+							for c in string(text) {
+								if c == '\n' {
+									state.cursor_x = 0
+									state.cursor_y += 1
+									if int(state.cursor_y) == len(state.buffer) {
+										append(&state.buffer, make([dynamic]rune, 0))
+									}
+								} else {
+									state_append_char(&state, c)
+								}
+								render = true
+							}
+						}
+					}
+				case .TAB:
+					state_append_char(&state, ' ')
+					state_append_char(&state, ' ')
+					render = true
 				case .RETURN:
-					fmt.println(state)
 					line := &state.buffer[state.cursor_y]
 					new_line := make([dynamic]rune, 0)
 					if int(state.cursor_x) < len(line) {
@@ -113,8 +134,6 @@ main :: proc() {
 							pop(line)
 						}
 					}
-
-					fmt.println(new_line)
 
 					state.cursor_x = 0
 					state.cursor_y += 1
@@ -126,10 +145,7 @@ main :: proc() {
 					}
 
 					render = true
-
-					fmt.println(state)
 				case .BACKSPACE:
-					fmt.println(state)
 					line := &state.buffer[state.cursor_y]
 
 					if state.cursor_y == 0 {
@@ -202,12 +218,33 @@ main :: proc() {
 				}
 			case .WINDOWEVENT:
 				if event.window.event == .SIZE_CHANGED {
-					fmt.println(
-						"window resized, new size: ",
-						event.window.data1,
-						"x",
-						event.window.data2,
-					)
+					state.window_width = event.window.data1
+					state.window_height = event.window.data2
+					render = true
+				}
+			case .MOUSEWHEEL:
+				scroll_speed := state.font_height
+
+				switch {
+				case event.wheel.y > 0:
+					// up
+					if state.viewport_y > 0 {
+						state.viewport_y -= scroll_speed
+						render = true
+					}
+				case event.wheel.y < 0:
+					// down
+					max_height := i32(len(state.buffer)) * state.font_height
+					lines_per_screen := state.window_height / state.font_height
+
+					can_scroll_down :=
+						state.viewport_y < max_height - state.window_height / 2 &&
+						i32(len(state.buffer)) > lines_per_screen
+
+					if can_scroll_down {
+						state.viewport_y += scroll_speed
+						render = true
+					}
 				}
 			case .QUIT:
 				break loop
@@ -228,6 +265,16 @@ main :: proc() {
 					continue
 				}
 
+				rect := SDL.Rect {
+					y = i32(y) * state.font_height - state.viewport_y,
+					h = state.font_height,
+				}
+				if rect.y + rect.h < 0 ||
+				   rect.x > state.window_width ||
+				   rect.y > state.window_height {
+					continue
+				}
+
 				line_str := utf8.runes_to_string(line[:])
 				line_cstr := strings.clone_to_cstring(line_str)
 				surface := TTF.RenderUTF8_Blended(
@@ -241,25 +288,23 @@ main :: proc() {
 					return
 				}
 				defer SDL.FreeSurface(surface)
-				text := SDL.CreateTextureFromSurface(renderer, surface)
-				if text == nil {
+				rect.w = surface.w
+
+				texture := SDL.CreateTextureFromSurface(renderer, surface)
+				if texture == nil {
 					err := SDL.GetErrorString()
 					fmt.eprintln("failed to create texture from surface: ", err)
 					return
 				}
-				defer SDL.DestroyTexture(text)
-				SDL.RenderCopy(
-					renderer,
-					text,
-					nil,
-					&SDL.Rect{20, 20 + i32(y) * state.font_height, surface.w, surface.h},
-				)
+				defer SDL.DestroyTexture(texture)
+
+				SDL.RenderCopy(renderer, texture, nil, &rect)
 			}
 
 			// render cursor
 
 			{
-				x, y, h: i32 = 20, 20 + state.font_height * state.cursor_y, state.font_height
+				x, y, h: i32 = 0, state.font_height * state.cursor_y, state.font_height
 
 				// get x offset and height of cursor
 				if int(state.cursor_y) < len(state.buffer) {
@@ -285,7 +330,7 @@ main :: proc() {
 						}
 					}
 				}
-				dst := SDL.Rect{x, y, 2, h}
+				dst := SDL.Rect{x, y - state.viewport_y, 2, h}
 				SDL.SetRenderDrawColor(renderer, 255, 255, 255, 255)
 				if SDL.RenderFillRect(renderer, &dst) != 0 {
 					err := SDL.GetErrorString()
@@ -300,7 +345,7 @@ main :: proc() {
 		}
 
 		duration := time.tick_since(start)
-		// fmt.println("duration: ", duration)
+		fmt.println("duration: ", duration)
 
 		render = false
 	}
