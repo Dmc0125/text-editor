@@ -12,7 +12,7 @@ import "core:unicode/utf8"
 import SDL "vendor:sdl2"
 import TTF "vendor:sdl2/ttf"
 
-DEFAULT_WINDOW_WIDTH :: 1200
+DEFAULT_WINDOW_WIDTH :: 1280
 DEFAULT_WINDOW_HEIGHT :: 800
 
 Mode :: enum {
@@ -22,33 +22,27 @@ Mode :: enum {
 }
 
 State :: struct {
+	window_width, window_height:  i32,
 	window:                       ^SDL.Window,
 	renderer:                     ^SDL.Renderer,
 
-	// scroll
-	window_width, window_height:  i32,
-	viewport_x, viewport_y:       i32,
-	scroll_speed:                 i32,
-	last_line_y_on_screen:        i32,
-
-	// font
-	font:                         ^TTF.Font,
-	font_width, font_height:      i32,
-	spaces_per_tab:               i32,
-
 	// buffer
 	buffer:                       [dynamic][dynamic]rune,
-	cursor_x, cursor_y:           i32,
-	show_cursor:                  bool,
+	cursor_char, cursor_line:     i32,
 	mode:                         Mode,
 	last_proceesed_key_timestamp: u32,
+	spaces_per_tab:               i32,
+
+	// ui
+	font_small:                   Font,
+	font_code:                    Font,
+	editor_panel:                 EditorPanel,
+	bottom_bar:                   BottomBar,
 }
 
 state_init :: proc(state: ^State, window_width, window_height: i32) -> string {
 	state.window_width = window_width
 	state.window_height = window_height
-	state.buffer = make([dynamic][dynamic]rune, 0)
-	append(&state.buffer, make([dynamic]rune, 0))
 
 	if SDL.Init(SDL.INIT_VIDEO) != 0 {
 		fmt.eprintln("failed to init SDL")
@@ -74,63 +68,33 @@ state_init :: proc(state: ^State, window_width, window_height: i32) -> string {
 		return "failed to init ttf"
 	}
 
+	state.buffer = make([dynamic][dynamic]rune, 0)
+	append(&state.buffer, make([dynamic]rune, 0))
+
 	return ""
 }
 
-state_fini :: proc(state: ^State) {
-	SDL.DestroyRenderer(state.renderer)
-	SDL.DestroyWindow(state.window)
-}
-
-state_set_screen_size :: proc(state: ^State, width, height: i32) {
-	state.window_width = width
-	state.window_height = height
-
-	if state.font != nil {
-		lines_per_screen_index := state.window_height / state.font_height - 1
-		state.last_line_y_on_screen = state.font_height * lines_per_screen_index
-	}
-}
-
-state_open_font :: proc(state: ^State, path: cstring, size: int) -> bool {
-	state.font = TTF.OpenFont(path, c.int(size))
-	if state.font == nil {
-		return false
-	}
-	state.font_height = i32(TTF.FontHeight(state.font))
-	state.spaces_per_tab = 2
-	state.scroll_speed = state.font_height
-
-	TTF.GlyphMetrics32(state.font, 'A', nil, nil, nil, nil, &state.font_width)
-	state.font_width = i32(f32(state.font_width) * 1.25)
-
-	lines_per_screen_index := state.window_height / state.font_height - 1
-	state.last_line_y_on_screen = state.font_height * lines_per_screen_index
-
-	return true
-}
-
 buffer_insert_rune :: proc(state: ^State, char: rune) {
-	line := &state.buffer[state.cursor_y]
+	line := &state.buffer[state.cursor_line]
 
-	if int(state.cursor_x) == len(line) {
+	if int(state.cursor_char) == len(line) {
 		append(line, char)
 	} else {
-		inject_at(line, state.cursor_x, char)
+		inject_at(line, state.cursor_char, char)
 	}
-	state.cursor_x += 1
+	state.cursor_char += 1
 }
 
 buffer_insert_text :: proc(state: ^State, text: string) {
 	for c in text {
 		if c == '\n' {
-			state.cursor_x = 0
-			state.cursor_y += 1
-			if int(state.cursor_y) == len(state.buffer) {
+			state.cursor_char = 0
+			state.cursor_line += 1
+			if int(state.cursor_line) == len(state.buffer) {
 				append(&state.buffer, make([dynamic]rune, 0))
 			}
 
-			state_scroll_down(state)
+			editor_panel_scroll_down(&state.editor_panel, state)
 		} else if c == '\t' {
 			for i in 0 ..< state.spaces_per_tab {
 				buffer_insert_rune(state, ' ')
@@ -141,20 +105,6 @@ buffer_insert_text :: proc(state: ^State, text: string) {
 	}
 }
 
-
-state_scroll_up :: proc(state: ^State) {
-	line_y := state.cursor_y * state.font_height
-	if line_y - state.viewport_y == 0 {
-		state.viewport_y -= state.font_height
-	}
-}
-
-state_scroll_down :: proc(state: ^State) {
-	line_y := (state.cursor_y) * state.font_height - state.viewport_y
-	if line_y == state.last_line_y_on_screen {
-		state.viewport_y += state.font_height
-	}
-}
 
 state_handle_keydown :: proc(state: ^State, event: SDL.KeyboardEvent) -> (render: bool) {
 	switch state.mode {
@@ -169,58 +119,58 @@ state_handle_keydown :: proc(state: ^State, event: SDL.KeyboardEvent) -> (render
 			}
 			render = true
 		case .RETURN:
-			line := &state.buffer[state.cursor_y]
+			line := &state.buffer[state.cursor_line]
 			rem := make([dynamic]rune)
-			if int(state.cursor_x) < len(line) {
-				for i := len(line) - 1; i >= int(state.cursor_x); i -= 1 {
+			if int(state.cursor_char) < len(line) {
+				for i := len(line) - 1; i >= int(state.cursor_char); i -= 1 {
 					append(&rem, line[i])
 					pop(line)
 				}
 			}
 
-			state_scroll_down(state)
+			editor_panel_scroll_down(&state.editor_panel, state)
 
-			state.cursor_x = 0
-			state.cursor_y += 1
+			state.cursor_char = 0
+			state.cursor_line += 1
 
-			if int(state.cursor_y) == len(state.buffer) {
+			if int(state.cursor_line) == len(state.buffer) {
 				append(&state.buffer, rem)
 			} else {
-				inject_at(&state.buffer, state.cursor_y, rem)
+				inject_at(&state.buffer, state.cursor_line, rem)
 			}
 
 			render = true
 		case .BACKSPACE:
-			line := &state.buffer[state.cursor_y]
+			line := &state.buffer[state.cursor_line]
 
-			if state.cursor_y == 0 {
-				if len(line) > 0 && state.cursor_x > 0 {
-					ordered_remove(line, state.cursor_x - 1)
-					state.cursor_x -= 1
+			if state.cursor_line == 0 {
+				if len(line) > 0 && state.cursor_char > 0 {
+					ordered_remove(line, state.cursor_char - 1)
+					state.cursor_char -= 1
 					render = true
 				}
 			} else {
-				if state.cursor_x == 0 {
-					state_scroll_up(state)
+				if state.cursor_char == 0 {
+					editor_panel_scroll_up(&state.editor_panel, state)
 
 					if len(line) == 0 {
 						// delete line
-						ordered_remove(&state.buffer, state.cursor_y)
-						state.cursor_y -= 1
-						state.cursor_x = i32(len(state.buffer[state.cursor_y]))
+						ordered_remove(&state.buffer, state.cursor_line)
+						state.cursor_line -= 1
+						state.cursor_char = i32(len(state.buffer[state.cursor_line]))
 					} else {
 						// merge with previous line
-						prev_line := &state.buffer[state.cursor_y - 1]
-						ordered_remove(&state.buffer, state.cursor_y)
-						state.cursor_x = i32(len(prev_line))
-						state.cursor_y -= 1
+						prev_line := &state.buffer[state.cursor_line - 1]
+						ordered_remove(&state.buffer, state.cursor_line)
+						state.cursor_char = i32(len(prev_line))
+						state.cursor_line -= 1
 						append(prev_line, ..line[:])
 					}
 					render = true
 				} else if len(line) > 0 {
 					// delete char
-					ordered_remove(line, state.cursor_x - 1)
-					state.cursor_x -= 1
+					ordered_remove(line, state.cursor_char - 1)
+					state.cursor_char -= 1
 					render = true
 				}
 			}
@@ -232,51 +182,54 @@ state_handle_keydown :: proc(state: ^State, event: SDL.KeyboardEvent) -> (render
 			render = true
 		case .h:
 			// left
-			if state.cursor_x == 0 && state.cursor_y > 0 {
-				state_scroll_up(state)
+			if state.cursor_char == 0 && state.cursor_line > 0 {
+				editor_panel_scroll_up(&state.editor_panel, state)
 
-				state.cursor_y -= 1
-				prev_line := &state.buffer[state.cursor_y]
-				state.cursor_x = i32(len(prev_line))
+				state.cursor_line -= 1
+				prev_line := &state.buffer[state.cursor_line]
+				state.cursor_char = i32(len(prev_line))
 				render = true
-			} else if state.cursor_x > 0 {
-				state.cursor_x -= 1
+			} else if state.cursor_char > 0 {
+				state.cursor_char -= 1
+				editor_panel_scroll_left(&state.editor_panel, state)
 				render = true
 			}
 		case .j:
 			// down
-			if int(state.cursor_y) < len(state.buffer) - 1 {
-				state_scroll_down(state)
+			if int(state.cursor_line) < len(state.buffer) - 1 {
+				editor_panel_scroll_down(&state.editor_panel, state)
 
-				state.cursor_y += 1
-				next_line := &state.buffer[state.cursor_y]
-				state.cursor_x = min(i32(len(next_line)), state.cursor_x)
+				state.cursor_line += 1
+				next_line := &state.buffer[state.cursor_line]
+				state.cursor_char = min(i32(len(next_line)), state.cursor_char)
 				render = true
 			}
 		case .k:
 			// up
-			if state.cursor_y > 0 {
-				state_scroll_up(state)
+			if state.cursor_line > 0 {
+				editor_panel_scroll_up(&state.editor_panel, state)
 
-				state.cursor_y -= 1
-				prev_line := &state.buffer[state.cursor_y]
-				state.cursor_x = min(i32(len(prev_line)), state.cursor_x)
+				state.cursor_line -= 1
+				prev_line := &state.buffer[state.cursor_line]
+				state.cursor_char = min(i32(len(prev_line)), state.cursor_char)
 				render = true
 			}
 		case .l:
 			// right
 			if len(state.buffer) > 0 {
-				line := &state.buffer[state.cursor_y]
+				line := &state.buffer[state.cursor_line]
 
-				if int(state.cursor_x) == len(line) &&
-				   int(state.cursor_y) < len(state.buffer) - 1 {
-					state_scroll_down(state)
+				if int(state.cursor_char) == len(line) &&
+				   int(state.cursor_line) < len(state.buffer) - 1 {
+					editor_panel_scroll_down(&state.editor_panel, state)
+					state.editor_panel.scroll_x = 0
 
-					state.cursor_x = 0
-					state.cursor_y += 1
+					state.cursor_char = 0
+					state.cursor_line += 1
 					render = true
-				} else if len(line) > 0 && int(state.cursor_x) < len(line) {
-					state.cursor_x += 1
+				} else if len(line) > 0 && int(state.cursor_char) < len(line) {
+					state.cursor_char += 1
+					editor_panel_scroll_right(&state.editor_panel, state)
 					render = true
 				}
 			}
@@ -302,35 +255,6 @@ state_handle_keydown :: proc(state: ^State, event: SDL.KeyboardEvent) -> (render
 	return
 }
 
-render_text :: proc(state: ^State, text: []rune, x, y: i32, color: SDL.Color) -> bool {
-	rect := SDL.Rect {
-		x = x,
-		y = i32(y) * state.font_height - state.viewport_y,
-		h = state.font_height,
-	}
-	if rect.y + rect.h < 0 || rect.x > state.window_width || rect.y > state.window_height {
-		return true
-	}
-
-	line_str := utf8.runes_to_string(text)
-	line_cstr := strings.clone_to_cstring(line_str)
-	surface := TTF.RenderUTF8_Blended(state.font, line_cstr, color)
-	if surface == nil {
-		return false
-	}
-	defer SDL.FreeSurface(surface)
-	rect.w = surface.w
-
-	texture := SDL.CreateTextureFromSurface(state.renderer, surface)
-	if texture == nil {
-		return false
-	}
-	defer SDL.DestroyTexture(texture)
-
-	SDL.RenderCopy(state.renderer, texture, nil, &rect)
-
-	return true
-}
 
 main :: proc() {
 	state := State{}
@@ -338,13 +262,20 @@ main :: proc() {
 		fmt.println(err)
 		return
 	}
-	defer state_fini(&state)
 
-	if !state_open_font(&state, "fonts/JetBrainsMono-Regular.ttf", 16) {
-		err := SDL.GetErrorString()
-		fmt.eprintln("failed to open font: ", err)
+	FONT_DEFAULT :: "fonts/JetBrainsMono-Regular.ttf"
+
+	if !font_load(&state.font_small, FONT_DEFAULT, 14) {
+		fmt.eprintln("failed to load font_small: ", SDL.GetErrorString())
 		return
 	}
+	if !font_load(&state.font_code, FONT_DEFAULT, 16) {
+		fmt.eprintln("failed to load font_code: ", SDL.GetErrorString())
+		return
+	}
+
+	bottom_bar_init(&state.bottom_bar, &state)
+	editor_panel_init(&state.editor_panel, &state)
 
 	render := true
 	loop: for {
@@ -363,138 +294,78 @@ main :: proc() {
 					}
 
 					buffer_insert_rune(&state, char)
+					editor_panel_scroll_right(&state.editor_panel, &state)
 					render = true
 				}
 			case .KEYDOWN:
 				render = state_handle_keydown(&state, event.key)
 			case .WINDOWEVENT:
 				if event.window.event == .SIZE_CHANGED {
-					state_set_screen_size(&state, event.window.data1, event.window.data2)
+					state.window_width = event.window.data1
+					state.window_height = event.window.data2
+
+					bottom_bar_layout(&state.bottom_bar, &state)
+					editor_panel_layout(&state.editor_panel, &state)
+
 					render = true
 				}
 			case .MOUSEWHEEL:
 				switch {
 				case event.wheel.y > 0:
 					// up
-					if state.viewport_y > 0 {
-						state.viewport_y -= state.scroll_speed
+					if state.editor_panel.scroll_y > 0 {
+						state.editor_panel.scroll_y -= state.editor_panel.scroll_speed
 						render = true
 					}
 				case event.wheel.y < 0:
 					// down
-					max_height := i32(len(state.buffer)) * state.font_height
-					lines_per_screen := state.window_height / state.font_height
-
+					max_height := i32(len(state.buffer)) * state.font_code.char_height
 					can_scroll_down :=
-						state.viewport_y < max_height - state.window_height / 2 &&
-						i32(len(state.buffer)) > lines_per_screen
+						state.editor_panel.scroll_y < max_height - state.editor_panel.rect.h / 2 &&
+						i32(len(state.buffer)) > state.editor_panel.lines_per_screen
 
 					if can_scroll_down {
-						state.viewport_y += state.scroll_speed
+						state.editor_panel.scroll_y += state.editor_panel.scroll_speed
 						render = true
 					}
+				case event.wheel.x > 0:
+				// left
+				case event.wheel.x < 0:
+				// right
 				}
+
+
 			case .QUIT:
 				break loop
 			}
 
-			state.show_cursor = true
+			state.editor_panel.show_cursor = true
 		} else {
-			state.show_cursor = !state.show_cursor
+			state.editor_panel.show_cursor = !state.editor_panel.show_cursor
 			render = true
 		}
-
 
 		// render
 
 		if render {
-			// clear
-			SDL.SetRenderDrawColor(state.renderer, 0, 0, 0, 255)
-			SDL.RenderClear(state.renderer)
+			// // clear
+			// SDL.SetRenderDrawColor(state.renderer, 0, 0, 0, 255)
+			// SDL.RenderClear(state.renderer)
 
-			// render buffer
-			line_number_w := i32(state.font_width * 6)
-			buffer_x := line_number_w + state.font_width
-
-			SDL.SetRenderDrawColor(state.renderer, 50, 50, 50, 255)
-			SDL.RenderDrawLine(
-				state.renderer,
-				line_number_w,
-				0,
-				line_number_w,
-				state.window_height,
-			)
-
-			for line, y in state.buffer {
-				// render line number
-				line_number := fmt.tprint(i32(y + 1))
-				line_number_x :=
-					line_number_w - state.font_width * i32(len(line_number)) - state.font_width
-
-				if !render_text(
-					&state,
-					utf8.string_to_runes(line_number),
-					line_number_x,
-					i32(y),
-					SDL.Color{150, 150, 150, 255},
-				) {
-					fmt.eprintln("failed to render line number: ", SDL.GetErrorString())
-					return
-				}
-
-				if len(line) == 0 {
-					continue
-				}
-
-				// render line
-
-				if !render_text(&state, line[:], buffer_x, i32(y), SDL.Color{255, 255, 255, 255}) {
-					fmt.eprintln("failed to render line: ", SDL.GetErrorString())
-					return
-				}
+			if !editor_panel_render(&state.editor_panel, &state) {
+				fmt.eprintln("failed to render editor panel: ", SDL.GetErrorString())
+				return
 			}
 
-			// render cursor
-
-			if state.show_cursor {
-				x, y, h: i32 = buffer_x, state.font_height * state.cursor_y, state.font_height
-
-				// get x offset and height of cursor
-				if int(state.cursor_y) < len(state.buffer) {
-					line := state.buffer[state.cursor_y]
-					if len(line) > 0 {
-						for i in 0 ..< state.cursor_x {
-							advance: i32
-							if TTF.GlyphMetrics32(
-								   state.font,
-								   line[i],
-								   nil,
-								   nil,
-								   nil,
-								   nil,
-								   &advance,
-							   ) !=
-							   0 {
-								err := SDL.GetErrorString()
-								fmt.eprintln("failed to get glyph metrics: ", err)
-								return
-							}
-							x += advance
-						}
-					}
-				}
-				dst := SDL.Rect{x, y - state.viewport_y, 2, h}
-				SDL.SetRenderDrawColor(state.renderer, 255, 255, 255, 255)
-				if SDL.RenderFillRect(state.renderer, &dst) != 0 {
-					err := SDL.GetErrorString()
-					fmt.eprintln("failed to render cursor: ", err)
-					return
-				}
-
+			if !bottom_bar_render(&state.bottom_bar, &state) {
+				fmt.eprintln("failed to render bottom bar: ", SDL.GetErrorString())
+				return
 			}
 
 			// render
 			SDL.RenderPresent(state.renderer)
+
+			free_all(context.temp_allocator)
 		}
 
 		render = false
