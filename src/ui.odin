@@ -120,7 +120,6 @@ editor_panel_scroll_up :: proc(panel: ^EditorPanel, state: ^State) {
 
 editor_panel_scroll_down :: proc(panel: ^EditorPanel, state: ^State) {
 	line_y := (state.cursor_line) * state.font_code.char_height - panel.scroll_y
-	fmt.println("line_y", line_y)
 	if line_y == panel.last_visible_line_y {
 		panel.scroll_y += state.font_code.char_height
 	}

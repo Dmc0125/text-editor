@@ -315,6 +315,14 @@ main :: proc() {
 					// up
 					if state.editor_panel.scroll_y > 0 {
 						state.editor_panel.scroll_y -= state.editor_panel.scroll_speed
+
+						top_line_idx := state.editor_panel.scroll_y / state.font_code.char_height
+						bottom_line_idx := top_line_idx + (state.editor_panel.lines_per_screen - 1)
+
+						if state.cursor_line > bottom_line_idx {
+							state.cursor_line = bottom_line_idx
+						}
+
 						render = true
 					}
 				case event.wheel.y < 0:
@@ -326,6 +334,12 @@ main :: proc() {
 
 					if can_scroll_down {
 						state.editor_panel.scroll_y += state.editor_panel.scroll_speed
+
+						top_line_idx := state.editor_panel.scroll_y / state.font_code.char_height
+						if state.cursor_line < top_line_idx {
+							state.cursor_line = top_line_idx
+						}
+
 						render = true
 					}
 				case event.wheel.x > 0:
