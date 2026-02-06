@@ -1,5 +1,6 @@
 package main
 
+import "base:runtime"
 import "core:c"
 import "core:fmt"
 import "core:strings"
@@ -14,6 +15,7 @@ render_text :: proc(
 	rect: SDL.Rect,
 	text: string,
 	color: SDL.Color,
+	allocator: runtime.Allocator = context.temp_allocator,
 ) -> bool {
 	r := rect
 	r.h = font.char_height
