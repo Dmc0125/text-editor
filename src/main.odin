@@ -1,5 +1,6 @@
 package main
 
+import "base:runtime"
 import "core:c"
 import "core:container/intrusive/list"
 import "core:fmt"
@@ -18,95 +19,95 @@ import TTF "vendor:sdl2/ttf"
 DEFAULT_WINDOW_WIDTH :: 1280
 DEFAULT_WINDOW_HEIGHT :: 800
 
-Mode :: enum {
-	Normal,
-	Insert,
-	Visual,
-}
-
-State :: struct {
-	window_width, window_height:  i32,
-	window:                       ^SDL.Window,
-	renderer:                     ^SDL.Renderer,
-
-	// buffer
-	buffer:                       [dynamic][dynamic]rune,
-	cursor_char, cursor_line:     i32,
-	mode:                         Mode,
-	last_proceesed_key_timestamp: u32,
-	spaces_per_tab:               i32,
-
-	// ui
-	font_small:                   Font,
-	font_code:                    Font,
-	editor_panel:                 EditorPanel,
-	bottom_bar:                   BottomBar,
-}
-
-state_init :: proc(state: ^State, window_width, window_height: i32) -> string {
-	state.window_width = window_width
-	state.window_height = window_height
-
-	if SDL.Init(SDL.INIT_VIDEO) != 0 {
-		fmt.eprintln("failed to init SDL")
-	}
-
-	state.window = SDL.CreateWindow(
-		"Text editor",
-		SDL.WINDOWPOS_CENTERED,
-		SDL.WINDOWPOS_CENTERED,
-		window_width,
-		window_height,
-		{.RESIZABLE},
-	)
-	if state.window == nil {
-		return "failed to create window"
-	}
-
-	state.renderer = SDL.CreateRenderer(state.window, -1, {})
-	if state.renderer == nil {
-		return "failed to create renderer"
-	}
-	if TTF.Init() != 0 {
-		return "failed to init ttf"
-	}
-
-	state.buffer = make([dynamic][dynamic]rune, 0)
-	append(&state.buffer, make([dynamic]rune, 0))
-
-	return ""
-}
-
-buffer_insert_rune :: proc(state: ^State, char: rune) {
-	line := &state.buffer[state.cursor_line]
-
-	if int(state.cursor_char) == len(line) {
-		append(line, char)
-	} else {
-		inject_at(line, state.cursor_char, char)
-	}
-	state.cursor_char += 1
-}
-
-buffer_insert_text :: proc(state: ^State, text: string) {
-	for c in text {
-		if c == '\n' {
-			state.cursor_char = 0
-			state.cursor_line += 1
-			if int(state.cursor_line) == len(state.buffer) {
-				append(&state.buffer, make([dynamic]rune, 0))
-			}
-
-			editor_panel_scroll_down(&state.editor_panel, state)
-		} else if c == '\t' {
-			for i in 0 ..< state.spaces_per_tab {
-				buffer_insert_rune(state, ' ')
-			}
-		} else {
-			buffer_insert_rune(state, c)
-		}
-	}
-}
+// Mode :: enum {
+// 	Normal,
+// 	Insert,
+// 	Visual,
+// }
+//
+// State :: struct {
+// 	window_width, window_height:  i32,
+// 	window:                       ^SDL.Window,
+// 	renderer:                     ^SDL.Renderer,
+//
+// 	// buffer
+// 	buffer:                       [dynamic][dynamic]rune,
+// 	cursor_char, cursor_line:     i32,
+// 	mode:                         Mode,
+// 	last_proceesed_key_timestamp: u32,
+// 	spaces_per_tab:               i32,
+//
+// 	// ui
+// 	font_small:                   Font,
+// 	font_code:                    Font,
+// 	editor_panel:                 EditorPanel,
+// 	bottom_bar:                   BottomBar,
+// }
+//
+// state_init :: proc(state: ^State, window_width, window_height: i32) -> string {
+// 	state.window_width = window_width
+// 	state.window_height = window_height
+//
+// 	if SDL.Init(SDL.INIT_VIDEO) != 0 {
+// 		fmt.eprintln("failed to init SDL")
+// 	}
+//
+// 	state.window = SDL.CreateWindow(
+// 		"Text editor",
+// 		SDL.WINDOWPOS_CENTERED,
+// 		SDL.WINDOWPOS_CENTERED,
+// 		window_width,
+// 		window_height,
+// 		{.RESIZABLE},
+// 	)
+// 	if state.window == nil {
+// 		return "failed to create window"
+// 	}
+//
+// 	state.renderer = SDL.CreateRenderer(state.window, -1, {})
+// 	if state.renderer == nil {
+// 		return "failed to create renderer"
+// 	}
+// 	if TTF.Init() != 0 {
+// 		return "failed to init ttf"
+// 	}
+//
+// 	state.buffer = make([dynamic][dynamic]rune, 0)
+// 	append(&state.buffer, make([dynamic]rune, 0))
+//
+// 	return ""
+// }
+//
+// buffer_insert_rune :: proc(state: ^State, char: rune) {
+// 	line := &state.buffer[state.cursor_line]
+//
+// 	if int(state.cursor_char) == len(line) {
+// 		append(line, char)
+// 	} else {
+// 		inject_at(line, state.cursor_char, char)
+// 	}
+// 	state.cursor_char += 1
+// }
+//
+// buffer_insert_text :: proc(state: ^State, text: string) {
+// 	for c in text {
+// 		if c == '\n' {
+// 			state.cursor_char = 0
+// 			state.cursor_line += 1
+// 			if int(state.cursor_line) == len(state.buffer) {
+// 				append(&state.buffer, make([dynamic]rune, 0))
+// 			}
+//
+// 			editor_panel_scroll_down(&state.editor_panel, state)
+// 		} else if c == '\t' {
+// 			for i in 0 ..< state.spaces_per_tab {
+// 				buffer_insert_rune(state, ' ')
+// 			}
+// 		} else {
+// 			buffer_insert_rune(state, c)
+// 		}
+// 	}
+// }
 
 // state_handle_keydown :: proc(state: ^State, event: SDL.KeyboardEvent) -> (render: bool) {
 // 	switch state.mode {
@@ -257,6 +258,59 @@ buffer_insert_text :: proc(state: ^State, text: string) {
 // 	return
 // }
 
+render_text :: proc(
+	renderer: ^SDL.Renderer,
+	font: ^Font,
+	rect: SDL.Rect,
+	text: string,
+	color: SDL.Color,
+	allocator: runtime.Allocator = context.temp_allocator,
+) -> bool {
+	r := rect
+	r.h = font.char_height
+
+	surface := TTF.RenderUTF8_Blended(font.font, strings.clone_to_cstring(text), color)
+	if surface == nil {
+		return false
+	}
+	defer SDL.FreeSurface(surface)
+	r.w = surface.w
+
+	texture := SDL.CreateTextureFromSurface(renderer, surface)
+	if texture == nil {
+		return false
+	}
+	defer SDL.DestroyTexture(texture)
+
+	SDL.RenderCopy(renderer, texture, nil, &r)
+	return true
+}
+
+Font :: struct {
+	font:                    ^TTF.Font,
+	char_height, char_width: i32,
+}
+
+font_load :: proc(font: ^Font, path: string, size: int) -> bool {
+	font.font = TTF.OpenFont(strings.clone_to_cstring(path, context.temp_allocator), c.int(size))
+	if font.font == nil {
+		return false
+	}
+
+	font.char_height = i32(TTF.FontHeight(font.font))
+
+	if TTF.GlyphMetrics32(font.font, 'A', nil, nil, nil, nil, &font.char_width) != 0 {
+		return false
+	}
+	font.char_width = i32(f32(font.char_width) * 1.25)
+
+	return true
+}
+
+font_destroy :: proc(font: ^Font) {
+	TTF.CloseFont(font.font)
+}
+
 File :: struct {}
 
 Directory :: struct {
@@ -274,7 +328,6 @@ FileExplorerNode :: struct {
 	},
 
 	// ui
-	is_hovered:  bool,
 	using rect:  SDL.Rect,
 	hover_rect:  SDL.Rect,
 }
@@ -398,6 +451,7 @@ file_explorer_layout :: proc(fe: ^FileExplorer) {
 			continue
 		}
 		node.hover_rect = {fe.x, y, fe.w, fe.font.char_height + fe.spacing_y}
+		fmt.println(node.hover_rect)
 		node.rect = {
 			x = fe.x + fe.spacing_x,
 			y = y + node_padding,
@@ -406,6 +460,22 @@ file_explorer_layout :: proc(fe: ^FileExplorer) {
 		node.rect.w = fe.w - node.rect.x
 
 		y += fe.font.char_height + fe.spacing_y
+	}
+}
+
+file_explorer_toggle_node_children :: proc(fe: ^FileExplorer, parent_i: int, parent_path: string) {
+	for pi := parent_i + 1; pi < len(fe.nodes); pi += 1 {
+		fn := &fe.nodes[pi]
+		if fn.parent_path == parent_path {
+			fn.is_shown = !fn.is_shown
+			if fn.is_shown {
+				fe.shown_nodes_count += 1
+			} else {
+				fe.shown_nodes_count -= 1
+			}
+		} else {
+			break
+		}
 	}
 }
 
@@ -448,23 +518,13 @@ file_explorer_handle_keydown :: proc(fe: ^FileExplorer, event: SDL.KeyboardEvent
 
 		if focused_dir {
 			// toggle children
-			for focused_i += 1; focused_i < len(fe.nodes); focused_i += 1 {
-				fn := &fe.nodes[focused_i]
-				if fn.parent_path == focused_path {
-					fn.is_shown = !fn.is_shown
-					if fn.is_shown {
-						fe.shown_nodes_count += 1
-					} else {
-						fe.shown_nodes_count -= 1
-					}
-				} else {
-					break
-				}
-			}
-
+			file_explorer_toggle_node_children(fe, focused_i, focused_path)
 			file_explorer_layout(fe)
 		} else {
 			// load buffer
+			// file := fe.nodes[focused_i]
+
+			// os.read_entire_file_from_filename_or_err()
 		}
 
 		return true
@@ -478,34 +538,58 @@ Focus :: enum {
 }
 
 main :: proc() {
-	state := State{}
-	if err := state_init(&state, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT); len(err) > 0 {
-		fmt.println(err)
+	// init
+
+	if SDL.Init(SDL.INIT_VIDEO) != 0 {
+		fmt.eprintln("failed to init SDL: ", SDL.GetErrorString())
 		return
 	}
 
-	// load default fonts
+	window_width, window_height: i32 = DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT
+	window := SDL.CreateWindow(
+		"Text editor",
+		SDL.WINDOWPOS_CENTERED,
+		SDL.WINDOWPOS_CENTERED,
+		window_width,
+		window_height,
+		{.RESIZABLE},
+	)
+	if window == nil {
+		fmt.eprintln("failed to create window: ", SDL.GetErrorString())
+		return
+	}
+
+	renderer := SDL.CreateRenderer(window, -1, {})
+	if renderer == nil {
+		fmt.eprintln("failed to create renderer: ", SDL.GetErrorString())
+		return
+	}
+
+	// load fonts
+
+	if TTF.Init() != 0 {
+		fmt.eprintln("failed to init ttf: ", SDL.GetErrorString())
+		return
+	}
 
 	FONT_DEFAULT :: "fonts/JetBrainsMono-Regular.ttf"
 
-	if !font_load(&state.font_small, FONT_DEFAULT, 14) {
+	font_small, font_code: Font
+	if !font_load(&font_small, FONT_DEFAULT, 14) {
 		fmt.eprintln("failed to load font_small: ", SDL.GetErrorString())
 		return
 	}
-	if !font_load(&state.font_code, FONT_DEFAULT, 16) {
+	if !font_load(&font_code, FONT_DEFAULT, 16) {
 		fmt.eprintln("failed to load font_code: ", SDL.GetErrorString())
 		return
 	}
 
-	bottom_bar_init(&state.bottom_bar, &state)
-	editor_panel_init(&state.editor_panel, &state)
-
 	// state
 
 	file_explorer := FileExplorer {
-		font = &state.font_small,
+		font = &font_small,
 		shown = true,
-		rect = SDL.Rect{w = 200, h = state.window_height},
+		rect = SDL.Rect{w = 200, h = window_height},
 		spacing_x = 10,
 		spacing_y = 5,
 	}
@@ -514,20 +598,149 @@ main :: proc() {
 		return
 	}
 	file_explorer_layout(&file_explorer)
+	mouse_hover_node_path: string
+
+	// editor
+
+	Buffer :: [dynamic][dynamic]rune
+	buffers := make(map[string]Buffer)
 
 	focus := Focus.FileExplorer
+
 
 	// loop
 
 	render := true
 	loop: for {
+		// input
+
+		event: SDL.Event
+		if !render && SDL.WaitEventTimeout(&event, 500) {
+			#partial switch event.type {
+			case .TEXTINPUT:
+			// if state.mode == .Insert &&
+			//    event.text.timestamp != state.last_proceesed_key_timestamp {
+			// 	char, r := utf8.decode_rune_in_bytes(event.text.text[:])
+			// 	if r == utf8.RUNE_ERROR {
+			// 		fmt.println("invalid utf8 char: ", string(event.text.text[:]))
+			// 		return
+			// 	}
+			//
+			// 	buffer_insert_rune(&state, char)
+			// 	editor_panel_scroll_right(&state.editor_panel, &state)
+			// 	render = true
+			// }
+			case .KEYDOWN:
+				if focus == .FileExplorer {
+					render = file_explorer_handle_keydown(&file_explorer, event.key)
+				}
+			case .MOUSEBUTTONDOWN:
+				if mouse_hover_node_path != "" {
+					for n, i in file_explorer.nodes {
+						if n.path != mouse_hover_node_path || !n.is_shown {
+							continue
+						}
+						switch _ in n.data {
+						case Directory:
+							file_explorer_toggle_node_children(
+								&file_explorer,
+								i,
+								mouse_hover_node_path,
+							)
+							file_explorer_layout(&file_explorer)
+						case File:
+						}
+						render = true
+						break
+					}
+				}
+			case .MOUSEMOTION:
+				render = mouse_hover_node_path != ""
+				mouse_hover_node_path = ""
+
+				x, y := event.motion.x, event.motion.y
+				fe_max_x, fe_max_y :=
+					file_explorer.x + file_explorer.w, file_explorer.y + file_explorer.h
+				if x > file_explorer.x && x < fe_max_x && y > file_explorer.y && y < fe_max_y {
+					// inside file explorer
+
+					if len(file_explorer.nodes) > 0 {
+						for &n in &file_explorer.nodes {
+							if !n.is_shown {
+								continue
+							}
+							if y > n.hover_rect.y && y < n.hover_rect.y + n.hover_rect.h {
+								mouse_hover_node_path = n.path
+								render = true
+								break
+							}
+						}
+					}
+				}
+			case .WINDOWEVENT:
+				if event.window.event == .SIZE_CHANGED {
+					window_width = event.window.data1
+					window_height = event.window.data2
+
+					// bottom_bar_layout(&state.bottom_bar, &state)
+					// editor_panel_layout(&state.editor_panel, &state)
+
+					render = true
+				}
+			case .MOUSEWHEEL:
+			// switch {
+			// case event.wheel.y > 0:
+			// 	// up
+			// 	if state.editor_panel.scroll_y > 0 {
+			// 		state.editor_panel.scroll_y -= state.editor_panel.scroll_speed
+			//
+			// 		top_line_idx := state.editor_panel.scroll_y / state.font_code.char_height
+			// 		bottom_line_idx := top_line_idx + (state.editor_panel.lines_per_screen - 1)
+			//
+			// 		if state.cursor_line > bottom_line_idx {
+			// 			state.cursor_line = bottom_line_idx
+			// 		}
+			//
+			// 		render = true
+			// 	}
+			// case event.wheel.y < 0:
+			// 	// down
+			// 	max_height := i32(len(state.buffer)) * state.font_code.char_height
+			// 	can_scroll_down :=
+			// 		state.editor_panel.scroll_y < max_height - state.editor_panel.rect.h / 2 &&
+			// 		i32(len(state.buffer)) > state.editor_panel.lines_per_screen
+			//
+			// 	if can_scroll_down {
+			// 		state.editor_panel.scroll_y += state.editor_panel.scroll_speed
+			//
+			// 		top_line_idx := state.editor_panel.scroll_y / state.font_code.char_height
+			// 		if state.cursor_line < top_line_idx {
+			// 			state.cursor_line = top_line_idx
+			// 		}
+			//
+			// 		render = true
+			// 	}
+			// case event.wheel.x > 0:
+			// // left
+			// case event.wheel.x < 0:
+			// // right
+			// }
+			case .QUIT:
+				break loop
+			}
+
+			// state.editor_panel.show_cursor = true
+		} else {
+			// state.editor_panel.show_cursor = !state.editor_panel.show_cursor
+			render = true
+		}
 
 		// render
 
 		if render {
 			// clear screen
-			SDL.SetRenderDrawColor(state.renderer, 0, 0, 0, 255)
-			if SDL.RenderClear(state.renderer) != 0 {
+			SDL.SetRenderDrawColor(renderer, 0, 0, 0, 255)
+			if SDL.RenderClear(renderer) != 0 {
 				fmt.eprintln("failed to clear screen: ", SDL.GetErrorString())
 				return
 			}
@@ -540,16 +753,16 @@ main :: proc() {
 				// render file explorer
 
 				// render sidebar
-				SDL.SetRenderDrawColor(state.renderer, expand_values(bg_color))
-				if SDL.RenderFillRect(state.renderer, &file_explorer.rect) != 0 {
+				SDL.SetRenderDrawColor(renderer, expand_values(bg_color))
+				if SDL.RenderFillRect(renderer, &file_explorer.rect) != 0 {
 					fmt.eprintln("failed to render file explorer: ", SDL.GetErrorString())
 					return
 				}
 
 				{ 	// render right border
 					x, y, w, h := expand_values(file_explorer.rect)
-					SDL.SetRenderDrawColor(state.renderer, expand_values(separator_color))
-					if SDL.RenderDrawLine(state.renderer, x + w, y, x + w + 1, y + h) != 0 {
+					SDL.SetRenderDrawColor(renderer, expand_values(separator_color))
+					if SDL.RenderDrawLine(renderer, x + w, y, x + w + 1, y + h) != 0 {
 						fmt.eprintln("failed to render file explorer: ", SDL.GetErrorString())
 						return
 					}
@@ -557,8 +770,8 @@ main :: proc() {
 
 				// render project name
 				if !render_text(
-					state.renderer,
-					&state.font_small,
+					renderer,
+					&font_small,
 					file_explorer.project_name_text_rect,
 					file_explorer.project_name,
 					text_color,
@@ -569,8 +782,8 @@ main :: proc() {
 
 				{ 	// render file name separator
 					x, y, w, h := expand_values(file_explorer.project_name_separator_rect)
-					SDL.SetRenderDrawColor(state.renderer, expand_values(separator_color))
-					if SDL.RenderDrawLine(state.renderer, x, y, x + w, y) != 0 {
+					SDL.SetRenderDrawColor(renderer, expand_values(separator_color))
+					if SDL.RenderDrawLine(renderer, x, y, x + w, y) != 0 {
 						fmt.eprintln(
 							"failed to render file name separator: ",
 							SDL.GetErrorString(),
@@ -585,14 +798,22 @@ main :: proc() {
 						continue
 					}
 
-					if node_idx == file_explorer.node_line_idx {
-						SDL.SetRenderDrawColor(state.renderer, 50, 50, 50, 255)
+					if n.path == mouse_hover_node_path {
+						SDL.SetRenderDrawColor(renderer, 80, 80, 80, 255)
 						r := n.hover_rect
-						if SDL.RenderFillRect(state.renderer, &r) != 0 {
+						if SDL.RenderFillRect(renderer, &r) != 0 {
+							fmt.eprintln("failed to render file explorer: ", SDL.GetErrorString())
+							return
+						}
+					} else if node_idx == file_explorer.node_line_idx {
+						SDL.SetRenderDrawColor(renderer, 50, 50, 50, 255)
+						r := n.hover_rect
+						if SDL.RenderFillRect(renderer, &r) != 0 {
 							fmt.eprintln("failed to render file explorer: ", SDL.GetErrorString())
 							return
 						}
 					}
+
 					node_idx += 1
 
 					name := n.name
@@ -604,105 +825,20 @@ main :: proc() {
 						color = SDL.Color{150, 150, 255, 255}
 					}
 
-					if !render_text(state.renderer, &state.font_small, n.rect, name, color) {
+					if !render_text(renderer, &font_small, n.rect, name, color) {
 						fmt.eprintln("failed to render file explorer: ", SDL.GetErrorString())
 						return
 					}
 				}
-
-				render = false
 			}
 
 			// render editor
-
 			// render
-			SDL.RenderPresent(state.renderer)
+
+			render = false
+			SDL.RenderPresent(renderer)
 
 			free_all(context.temp_allocator)
-		}
-
-		// input
-
-		event: SDL.Event
-		if SDL.WaitEventTimeout(&event, 500) {
-			#partial switch event.type {
-			case .TEXTINPUT:
-				if state.mode == .Insert &&
-				   event.text.timestamp != state.last_proceesed_key_timestamp {
-					char, r := utf8.decode_rune_in_bytes(event.text.text[:])
-					if r == utf8.RUNE_ERROR {
-						fmt.println("invalid utf8 char: ", string(event.text.text[:]))
-						return
-					}
-
-					buffer_insert_rune(&state, char)
-					editor_panel_scroll_right(&state.editor_panel, &state)
-					render = true
-				}
-			case .KEYDOWN:
-				if focus == .FileExplorer {
-					render = file_explorer_handle_keydown(&file_explorer, event.key)
-				}
-			case .MOUSEBUTTONDOWN:
-				fmt.println(event.button)
-			case .WINDOWEVENT:
-				if event.window.event == .SIZE_CHANGED {
-					state.window_width = event.window.data1
-					state.window_height = event.window.data2
-
-					bottom_bar_layout(&state.bottom_bar, &state)
-					editor_panel_layout(&state.editor_panel, &state)
-
-					render = true
-				}
-			case .MOUSEWHEEL:
-				switch {
-				case event.wheel.y > 0:
-					// up
-					if state.editor_panel.scroll_y > 0 {
-						state.editor_panel.scroll_y -= state.editor_panel.scroll_speed
-
-						top_line_idx := state.editor_panel.scroll_y / state.font_code.char_height
-						bottom_line_idx := top_line_idx + (state.editor_panel.lines_per_screen - 1)
-
-						if state.cursor_line > bottom_line_idx {
-							state.cursor_line = bottom_line_idx
-						}
-
-						render = true
-					}
-				case event.wheel.y < 0:
-					// down
-					max_height := i32(len(state.buffer)) * state.font_code.char_height
-					can_scroll_down :=
-						state.editor_panel.scroll_y < max_height - state.editor_panel.rect.h / 2 &&
-						i32(len(state.buffer)) > state.editor_panel.lines_per_screen
-
-					if can_scroll_down {
-						state.editor_panel.scroll_y += state.editor_panel.scroll_speed
-
-						top_line_idx := state.editor_panel.scroll_y / state.font_code.char_height
-						if state.cursor_line < top_line_idx {
-							state.cursor_line = top_line_idx
-						}
-
-						render = true
-					}
-				case event.wheel.x > 0:
-				// left
-				case event.wheel.x < 0:
-				// right
-				}
-
-
-			case .QUIT:
-				break loop
-			}
-
-			state.editor_panel.show_cursor = true
-		} else {
-			state.editor_panel.show_cursor = !state.editor_panel.show_cursor
-			render = true
 		}
 	}
 }
