@@ -37,8 +37,6 @@ Context :: struct {
 	renderer:                         ^SDL.Renderer,
 	window_width, window_height:      i32,
 	focus:                            Focus,
-	buffers:                          map[string]Buffer,
-	shown_buffer:                     string,
 
 	// mouse
 	resizing:                         Resizing,
@@ -68,11 +66,15 @@ Context :: struct {
 }
 
 Font :: struct {
-	font:                    ^TTF.Font,
-	char_height, char_width: i32,
+	font:                                  ^TTF.Font,
+	char_height, char_width:               i32,
+	glyph_atlas:                           ^SDL.Texture,
+	glyph_atlas_x, glyph_atlas_y:          i32,
+	glyph_atlas_width, glyph_atlas_height: i32,
+	glyph_sources:                         map[rune]SDL.Rect,
 }
 
-font_load :: proc(font: ^Font, path: string, size: int) -> bool {
+font_load :: proc(ctx: ^Context, font: ^Font, path: string, size: int) -> bool {
 	font.font = TTF.OpenFont(strings.clone_to_cstring(path, context.temp_allocator), c.int(size))
 	if font.font == nil {
 		return false
@@ -85,7 +87,87 @@ font_load :: proc(font: ^Font, path: string, size: int) -> bool {
 	}
 	font.char_width = i32(f32(font.char_width) * 1.25)
 
+	// default glyphs
+	FIRST_GLYPH :: 32
+	DEFAULT_GLYPHS_COUNT :: 127 - FIRST_GLYPH // 96 glyphs
+	surfaces: [DEFAULT_GLYPHS_COUNT]^SDL.Surface
+	total_width: i32 = 0
+
+	for i in FIRST_GLYPH ..< 127 {
+		surface := TTF.RenderGlyph32_Blended(font.font, rune(i), SDL.Color{255, 255, 255, 255})
+		if surface == nil {
+			return false
+		}
+		surfaces[i - FIRST_GLYPH] = surface
+		total_width += surface.w
+	}
+
+	font.glyph_atlas_width = total_width + 20 // total_width + 20 padding in case the font is not monospace
+	font.glyph_atlas_height = font.char_height * 12 // 12 rows * 96 glypgs = 1152 characters
+	font.glyph_atlas = SDL.CreateTexture(
+		ctx.renderer,
+		.ARGB8888,
+		.TARGET,
+		font.glyph_atlas_width,
+		font.glyph_atlas_height,
+	)
+	if font.glyph_atlas == nil {
+		return false
+	}
+
+	if SDL.SetTextureBlendMode(font.glyph_atlas, .BLEND) != 0 {
+		return false
+	}
+
+	x: i32 = 0
+	for s, i in surfaces {
+		defer SDL.FreeSurface(s)
+
+		r := SDL.Rect{x, 0, s.w, s.h}
+		if SDL.UpdateTexture(font.glyph_atlas, &r, s.pixels, s.pitch) != 0 {
+			return false
+		}
+
+		font.glyph_sources[rune(i + FIRST_GLYPH)] = r
+		x += s.w
+	}
+
+	font.glyph_atlas_y = 1
+
 	return true
+}
+
+font_get_glyph_rect :: proc(ctx: ^Context, font: ^Font, ch: rune) -> (r: SDL.Rect, ok: bool) {
+	r, ok = font.glyph_sources[ch]
+	if ok {
+		return
+	}
+
+	surface := TTF.RenderGlyph32_Blended(font.font, ch, SDL.Color{255, 255, 255, 255})
+	if surface == nil {
+		return
+	}
+	defer SDL.FreeSurface(surface)
+
+	r = SDL.Rect {
+		x = font.glyph_atlas_x,
+		y = font.glyph_atlas_y,
+		w = surface.w,
+		h = surface.h,
+	}
+
+	if r.x + r.w > font.glyph_atlas_width {
+		font.glyph_atlas_x = 0
+		font.glyph_atlas_y += 1
+		r.x = 0
+		r.y = font.glyph_atlas_y
+	} else {
+		font.glyph_atlas_x += r.w
+	}
+
+	font.glyph_sources[ch] = r
+	ok = SDL.UpdateTexture(font.glyph_atlas, &r, surface.pixels, surface.pitch) == 0
+	return
 }
 
 font_destroy :: proc(font: ^Font) {
@@ -356,6 +438,7 @@ file_explorer_toggle_node_children :: proc(fe: ^FileExplorer, parent_i: int, par
 file_explorer_handle_keydown :: proc(
 	ctx: ^Context,
 	fe: ^FileExplorer,
+	editor: ^Editor,
 	event: SDL.KeyboardEvent,
 ) -> bool {
 	#partial switch event.keysym.sym {
@@ -374,6 +457,8 @@ file_explorer_handle_keydown :: proc(
 	case .b:
 		if .LCTRL in event.keysym.mod {
 			fe.shown = !fe.shown
+			file_explorer_layout(ctx, fe)
+			editor_layout(ctx, editor, fe)
 			return true
 		}
 	case .RETURN:
@@ -400,6 +485,8 @@ file_explorer_handle_keydown :: proc(
 			file_explorer_layout(ctx, fe)
 		} else {
 			// load buffer
+			node := fe.nodes[focused_i]
+			editor_load_buffer(ctx, editor, &node)
 		}
 
 		return true
@@ -409,136 +496,14 @@ file_explorer_handle_keydown :: proc(
 }
 
 BufferLine :: struct {
-	number:       i32,
-	runes:        [dynamic]rune,
-	width:        i32,
-	texture:      ^SDL.Texture,
-	line_surface: ^SDL.Surface,
-	line_texture: ^SDL.Texture,
-}
-
-buffer_line_create_texture :: proc(
-	ctx: ^Context,
-	buffer_line: ^BufferLine,
-	line_number: i32,
-	line_number_bar_width: i32,
-) -> bool {
-	BUFFER_SPACING :: SPACING * 2
-
-	buffer_line.width = line_number_bar_width + BUFFER_SPACING
-	for rune in buffer_line.runes {
-		advance: c.int
-		if TTF.GlyphMetrics32(ctx.font_code.font, rune, nil, nil, nil, nil, &advance) != 0 {
-			return false
-		}
-		buffer_line.width += advance
-	}
-
-	if buffer_line.texture == nil {
-		buffer_line.texture = SDL.CreateTexture(
-			ctx.renderer,
-			.RGBA8888,
-			.TARGET,
-			buffer_line.width,
-			ctx.font_code.char_height,
-		)
-		if buffer_line.texture == nil {
-			return false
-		}
-		if SDL.SetTextureBlendMode(buffer_line.texture, .BLEND) != 0 {
-			return false
-		}
-	}
-
-	if SDL.SetRenderTarget(ctx.renderer, buffer_line.texture) != 0 {
-		return false
-	}
-	defer SDL.SetRenderTarget(ctx.renderer, nil)
-
-	// clear
-	if SDL.SetRenderDrawColor(ctx.renderer, expand_values(ctx.editor_bg_color)) != 0 {
-		return false
-	}
-	if SDL.RenderClear(ctx.renderer) != 0 {
-		return false
-	}
-
-	// render
-
-	{ 	// line number
-		line_number := fmt.ctprintf("%d", line_number)
-		if SDL.SetRenderDrawColor(ctx.renderer, expand_values(ctx.editor_line_number_color)) != 0 {
-			return false
-		}
-		line_number_surface := TTF.RenderUTF8_Blended(
-			ctx.font_code.font,
-			line_number,
-			ctx.editor_line_number_color,
-		)
-		if line_number_surface == nil {
-			return false
-		}
-		defer SDL.FreeSurface(line_number_surface)
-
-		texture := SDL.CreateTextureFromSurface(ctx.renderer, line_number_surface)
-		if texture == nil {
-			return false
-		}
-		defer SDL.DestroyTexture(texture)
-
-		if SDL.SetTextureBlendMode(texture, .BLEND) != 0 {
-			return false
-		}
-
-		r := SDL.Rect {
-			x = BUFFER_SPACING,
-			w = line_number_surface.w,
-			h = line_number_surface.h,
-		}
-		if SDL.RenderCopy(ctx.renderer, texture, nil, &r) != 0 {
-			return false
-		}
-	}
-
-	// line
-	if len(buffer_line.runes) > 0 {
-		if SDL.SetRenderDrawColor(ctx.renderer, expand_values(ctx.editor_text_color)) != 0 {
-			return false
-		}
-		line := utf8.runes_to_string(buffer_line.runes[:], allocator = context.temp_allocator)
-		cline := strings.clone_to_cstring(line, allocator = context.temp_allocator)
-
-		surface := TTF.RenderUTF8_Blended(ctx.font_code.font, cline, ctx.editor_text_color)
-		if surface == nil {
-			return false
-		}
-		defer SDL.FreeSurface(surface)
-
-		texture := SDL.CreateTextureFromSurface(ctx.renderer, surface)
-		if texture == nil {
-			return false
-		}
-		defer SDL.DestroyTexture(texture)
-
-		r := SDL.Rect {
-			x = line_number_bar_width + BUFFER_SPACING,
-			w = surface.w,
-			h = surface.h,
-		}
-		if SDL.RenderCopy(ctx.renderer, texture, nil, &r) != 0 {
-			return false
-		}
-	}
-
-	buffer_line.number = line_number
-
-	return true
+	number: i32,
+	runes:  [dynamic]rune,
 }
 
 Buffer :: struct {
 	name:                             string,
 	name_texture:                     ^SDL.Texture,
-	name_texture_width:               i32,
+	name_texture_rect:                SDL.Rect,
 	cursor_line_idx, cursor_char_idx: int,
 	lines:                            [dynamic]BufferLine,
 }
@@ -566,7 +531,8 @@ buffer_init :: proc(
 		}
 		defer SDL.FreeSurface(surface)
 
-		buffer.name_texture_width = surface.w
+		buffer.name_texture_rect.w = surface.w
+		buffer.name_texture_rect.h = surface.h
 
 		buffer.name_texture = SDL.CreateTextureFromSurface(ctx.renderer, surface)
 		if buffer.name_texture == nil {
@@ -580,27 +546,26 @@ buffer_init :: proc(
 
 	if len(file_data) == 0 {
 		l := BufferLine {
-			runes = make([dynamic]rune),
+			runes  = make([dynamic]rune),
+			number = 1,
 		}
-		buffer_line_create_texture(ctx, &l, 1, line_number_bar_width) or_return
 		append(&buffer.lines, l)
 		return true
 	}
 
-	line: BufferLine
-	line.runes = make([dynamic]rune)
-	line_number: i32 = 1
+	line := BufferLine {
+		runes  = make([dynamic]rune),
+		number = 1,
+	}
 
 	for c in string(file_data) {
 		switch c {
 		case '\n':
 			// append line
-			buffer_line_create_texture(ctx, &line, line_number, line_number_bar_width) or_return
 			append(&buffer.lines, line)
 
 			// new line
-			line_number += 1
-			line = BufferLine{}
+			line.number += 1
 			line.runes = make([dynamic]rune)
 		case '\t':
 			append(&line.runes, ' ', ' ')
@@ -609,45 +574,74 @@ buffer_init :: proc(
 		}
 	}
 
-	buffer_line_create_texture(ctx, &line, line_number, line_number_bar_width) or_return
 	append(&buffer.lines, line)
-
 	return true
 }
 
 Editor :: struct {
-	using rect:          SDL.Rect,
-	top_bar_rect:        SDL.Rect,
-	top_bar_border_rect: SDL.Rect,
+	using rect:         SDL.Rect,
+	line_number_bar_w:  i32,
+	buffer_x, buffer_y: i32,
 
 	//
-	buffers:             map[string]Buffer,
-	shown_buffer:        string,
+	buffers:            map[string]Buffer,
+	shown_buffer:       string,
 }
+
+
+BUFFER_SPACING :: SPACING * 2
 
 editor_layout :: proc(ctx: ^Context, editor: ^Editor, file_explorer: ^FileExplorer) {
 	// editor panel
-	editor.x = file_explorer.border_right_rect.x + file_explorer.border_right_rect.w
+	if file_explorer.shown {
+		editor.x = file_explorer.border_right_rect.x + file_explorer.border_right_rect.w
+	} else {
+		editor.x = 0
+	}
+
 	editor.y = 0
 	editor.w = ctx.window_width - editor.x
 	editor.h = ctx.window_height
 
-	// top bar
-	editor.top_bar_rect.x = editor.x
-	editor.top_bar_rect.y = editor.y
-	editor.top_bar_rect.w = editor.w
-	editor.top_bar_rect.h = TOP_BAR_HEIGHT
+	editor.buffer_x = editor.x + BUFFER_SPACING + editor.line_number_bar_w + BUFFER_SPACING
+	editor.buffer_y = TOP_BAR_HEIGHT + BUFFER_SPACING
 
-	// bottom border
-	editor.top_bar_border_rect.x = editor.top_bar_rect.x
-	editor.top_bar_border_rect.y = editor.top_bar_rect.y + editor.top_bar_rect.h
-	editor.top_bar_border_rect.w = editor.top_bar_rect.w
-	editor.top_bar_border_rect.h = 1
+	// buffer
+	buffer := editor.buffers[editor.shown_buffer]
+	// name
+	buffer.name_texture_rect.x = editor.x + BUFFER_SPACING
+	buffer.name_texture_rect.y = editor.y + TOP_BAR_HEIGHT / 2 - buffer.name_texture_rect.h / 2
+	editor.buffers[editor.shown_buffer] = buffer
 }
+
+editor_load_buffer :: proc(ctx: ^Context, editor: ^Editor, node: ^FileExplorerNode) {
+	load_file_start := time.tick_now()
+	file_data, err := os.read_entire_file_from_filename_or_err(node.path)
+	if err != nil {
+		fmt.eprintln("unable to read file: ", err)
+		return
+	}
+
+	fmt.println("load file time: ", time.tick_since(load_file_start))
+	buffer_init_start := time.tick_now()
+
+	buffer: Buffer
+	if !buffer_init(ctx, &buffer, node.name, file_data, ctx.font_code.char_width * 6) {
+		fmt.eprintln("failed to init buffer: ", SDL.GetErrorString())
+		return
+	}
+
+	fmt.println("buffer init time: ", time.tick_since(buffer_init_start))
+
+	editor.buffers[node.path] = buffer
+	editor.shown_buffer = node.path
+}
+
 
 process_event :: proc(
 	ctx: ^Context,
 	file_explorer: ^FileExplorer,
+	editor: ^Editor,
 	event: SDL.Event,
 ) -> (
 	render, quit: bool,
@@ -657,11 +651,11 @@ process_event :: proc(
 
 	case .KEYDOWN:
 		if ctx.focus == .FileExplorer {
-			render = file_explorer_handle_keydown(ctx, file_explorer, event.key)
+			render = file_explorer_handle_keydown(ctx, file_explorer, editor, event.key)
 		}
 	case .MOUSEBUTTONDOWN:
 		if file_explorer.hover_node_path != "" && file_explorer.shown {
-			for n, i in file_explorer.nodes {
+			for &n, i in &file_explorer.nodes {
 				if n.path != file_explorer.hover_node_path || !n.is_shown {
 					continue
 				}
@@ -675,29 +669,53 @@ process_event :: proc(
 					file_explorer_layout(ctx, file_explorer)
 				case File:
 					// load buffer
-					file_data, err := os.read_entire_file_from_filename_or_err(n.path)
-					if err != nil {
-						fmt.eprintln("unable to read file: ", err)
-						return
-					}
-
-					buffer: Buffer
-					if !buffer_init(
-						ctx,
-						&buffer,
-						n.name,
-						file_data,
-						ctx.font_code.char_width * 6,
-					) {
-						fmt.eprintln("failed to init buffer: ", SDL.GetErrorString())
-						return
-					}
-
-					ctx.buffers[n.path] = buffer
-					ctx.shown_buffer = n.path
+					editor_load_buffer(ctx, editor, &n)
+					editor_layout(ctx, editor, file_explorer)
 				}
 				render = true
 				break
+			}
+		} else if editor.shown_buffer != "" {
+			font := ctx.font_code
+
+			max_x := editor.buffer_x + editor.w - editor.buffer_x
+			max_y := editor.buffer_y + editor.h - editor.buffer_y
+
+			mouse_x, mouse_y := event.button.x, event.button.y
+			inside_x := mouse_x > editor.buffer_x && mouse_x < max_x
+			inside_y := mouse_y > editor.buffer_y && mouse_y < max_y
+
+			if inside_x && inside_y {
+				editor_y := mouse_y - editor.buffer_y
+				line_idx := int(editor_y / font.char_height)
+
+				buffer := editor.buffers[editor.shown_buffer]
+				buffer.cursor_line_idx = line_idx
+
+				buffer_line := buffer.lines[line_idx]
+				x := editor.buffer_x
+
+				for ch, i in buffer_line.runes {
+					chr, ok := font_get_glyph_rect(ctx, font, ch)
+					if !ok {
+						assert(false)
+					}
+
+					max_x := x + chr.w
+					if mouse_x >= x && mouse_x < max_x {
+						buffer.cursor_char_idx = i
+						editor.buffers[editor.shown_buffer] = buffer
+						render = true
+						return
+					}
+
+					x = max_x
+				}
+
+				// not found put cursor at the end of the line
+				buffer.cursor_char_idx = len(buffer_line.runes)
+				editor.buffers[editor.shown_buffer] = buffer
+				render = true
 			}
 		}
 	case .WINDOWEVENT:
@@ -717,7 +735,7 @@ process_event :: proc(
 	return
 }
 
-process_mouse_hover :: proc(ctx: ^Context, fe: ^FileExplorer) -> (render: bool) {
+process_mouse_hover :: proc(ctx: ^Context, fe: ^FileExplorer, editor: ^Editor) -> (render: bool) {
 	mouse_x, mouse_y: c.int = 0, 0
 	btn := SDL.GetMouseState(&mouse_x, &mouse_y)
 	left_btn_down := btn == SDL.BUTTON_LEFT
@@ -745,6 +763,7 @@ process_mouse_hover :: proc(ctx: ^Context, fe: ^FileExplorer) -> (render: bool) 
 		render = true
 
 		file_explorer_layout(ctx, fe)
+		editor_layout(ctx, editor, fe)
 
 		// stop resizing
 		if ctx.left_btn_down && !left_btn_down {
@@ -816,11 +835,16 @@ process_mouse_hover :: proc(ctx: ^Context, fe: ^FileExplorer) -> (render: bool) 
 		}
 	}
 
+
 	return
 }
 
 
 main :: proc() {
+	version: SDL.version
+	SDL.GetVersion(&version)
+	fmt.println(version)
+
 	// init
 
 	if SDL.Init(SDL.INIT_VIDEO) != 0 {
@@ -831,7 +855,6 @@ main :: proc() {
 	ctx := Context {
 		window_width  = DEFAULT_WINDOW_WIDTH,
 		window_height = DEFAULT_WINDOW_HEIGHT,
-		buffers       = make(map[string]Buffer),
 	}
 
 	window := SDL.CreateWindow(
@@ -863,11 +886,11 @@ main :: proc() {
 	FONT_DEFAULT :: "fonts/JetBrainsMono-Regular.ttf"
 
 	font_small, font_code: Font
-	if !font_load(&font_small, FONT_DEFAULT, 14) {
+	if !font_load(&ctx, &font_small, FONT_DEFAULT, 14) {
 		fmt.eprintln("failed to load font_small: ", SDL.GetErrorString())
 		return
 	}
-	if !font_load(&font_code, FONT_DEFAULT, 16) {
+	if !font_load(&ctx, &font_code, FONT_DEFAULT, 16) {
 		fmt.eprintln("failed to load font_code: ", SDL.GetErrorString())
 		return
 	}
@@ -889,7 +912,6 @@ main :: proc() {
 	ctx.editor_line_number_color = SDL.Color{150, 150, 150, 255}
 	ctx.editor_bg_color = SDL.Color{20, 20, 20, 255}
 
-
 	// file explorer
 
 	file_explorer: FileExplorer
@@ -898,6 +920,14 @@ main :: proc() {
 		return
 	}
 	file_explorer_layout(&ctx, &file_explorer)
+
+	// editor
+
+	editor: Editor
+	editor.buffers = make(map[string]Buffer)
+	editor.line_number_bar_w = font_code.char_width * 6
+	editor_layout(&ctx, &editor, &file_explorer)
+
 
 	// loop
 
@@ -912,24 +942,22 @@ main :: proc() {
 			input_start := time.tick_now()
 
 			quit: bool
-			if render, quit = process_event(&ctx, &file_explorer, event); quit {
+			if render, quit = process_event(&ctx, &file_explorer, &editor, event); quit {
 				break loop
 			}
 
 			for SDL.PollEvent(&event) {
-				r, quit := process_event(&ctx, &file_explorer, event)
+				r, quit := process_event(&ctx, &file_explorer, &editor, event)
 				if quit {
 					break loop
 				}
 				render = render || r
 			}
 
-			render = render || process_mouse_hover(&ctx, &file_explorer)
+			render = render || process_mouse_hover(&ctx, &file_explorer, &editor)
 
 			input_duration = time.tick_since(input_start)
 		}
-
-		fmt.println("input duration: ", input_duration)
 
 		// render
 
@@ -1038,85 +1066,209 @@ main :: proc() {
 
 			// render editor
 
-			if ctx.shown_buffer != "" {
-				r := SDL.Rect{}
-				if file_explorer.shown {
-					r.x = file_explorer.x + file_explorer.w + file_explorer.border_right_rect.w
-				}
-				r.w = ctx.window_width - r.x
-				r.h = ctx.window_height
+			// editor bg
 
-				SDL.SetRenderDrawColor(ctx.renderer, expand_values(ctx.editor_bg_color))
-				if SDL.RenderFillRect(ctx.renderer, &r) != 0 {
-					fmt.eprintln("failed to render editor: ", SDL.GetErrorString())
-					return
+			SDL.SetRenderDrawColor(ctx.renderer, expand_values(ctx.editor_bg_color))
+			if SDL.RenderFillRect(ctx.renderer, &editor.rect) != 0 {
+				fmt.eprintln("failed to render editor: ", SDL.GetErrorString())
+				return
+			}
+
+			if editor.shown_buffer != "" {
+				{ 	// top bar
+					SDL.SetRenderDrawColor(
+						ctx.renderer,
+						expand_values(ctx.editor_top_bar_bg_color),
+					)
+					r := editor.rect
+					r.h = TOP_BAR_HEIGHT
+					if SDL.RenderFillRect(ctx.renderer, &r) != 0 {
+						fmt.eprintln("failed to render editor: ", SDL.GetErrorString())
+						return
+					}
+
+					// top bar border
+
+					SDL.SetRenderDrawColor(ctx.renderer, expand_values(ctx.separator_color))
+					br := SDL.Rect {
+						x = r.x,
+						w = r.w,
+						h = 1,
+					}
+					br.y = r.y + r.h - br.h
+					if SDL.RenderFillRect(ctx.renderer, &br) != 0 {
+						fmt.eprintln("failed to render editor: ", SDL.GetErrorString())
+						return
+					}
 				}
 
-				// top bar
 
-				top_bar_rect := SDL.Rect {
-					x = r.x,
-					y = r.y,
-					w = r.w,
-					h = 40,
-				}
-				SDL.SetRenderDrawColor(ctx.renderer, expand_values(ctx.editor_top_bar_bg_color))
-				if SDL.RenderFillRect(ctx.renderer, &top_bar_rect) != 0 {
-					fmt.eprintln("failed to render editor: ", SDL.GetErrorString())
-					return
-				}
+				// buffer name
 
-				SDL.SetRenderDrawColor(ctx.renderer, expand_values(ctx.separator_color))
-				if SDL.RenderDrawLine(
+				buffer := editor.buffers[editor.shown_buffer]
+
+				if SDL.RenderCopy(
 					   ctx.renderer,
-					   top_bar_rect.x,
-					   top_bar_rect.y + top_bar_rect.h,
-					   top_bar_rect.x + top_bar_rect.w,
-					   top_bar_rect.y + top_bar_rect.h,
+					   buffer.name_texture,
+					   nil,
+					   &buffer.name_texture_rect,
 				   ) !=
 				   0 {
 					fmt.eprintln("failed to render editor: ", SDL.GetErrorString())
 					return
 				}
 
-				// file
-
-				buffer := ctx.buffers[ctx.shown_buffer]
-				spacing: i32 = 10
-
-				{ 	// file name
-					r := SDL.Rect {
-						x = top_bar_rect.x + spacing,
-						y = top_bar_rect.y + top_bar_rect.h / 2 - font_small.char_height / 2,
-						w = buffer.name_texture_width,
-						h = font_small.char_height,
+				{ 	// buffer
+					x := editor.buffer_x
+					dst_rect := SDL.Rect {
+						x = x,
+						y = editor.buffer_y,
 					}
-					if SDL.RenderCopy(ctx.renderer, buffer.name_texture, nil, &r) != 0 {
-						fmt.eprintln("failed to render editor: ", SDL.GetErrorString())
-						return
+
+					{ 	// line_number_bar_border
+						if SDL.SetRenderDrawColor(
+							   ctx.renderer,
+							   expand_values(SDL.Color{40, 40, 40, 255}),
+						   ) !=
+						   0 {
+							fmt.eprintln("failed to set draw color: ", SDL.GetErrorString())
+							return
+						}
+						r := SDL.Rect {
+							x = editor.x + BUFFER_SPACING + editor.line_number_bar_w - 1,
+							y = editor.y,
+							w = 1,
+							h = editor.h,
+						}
+						if SDL.RenderDrawRect(ctx.renderer, &r) != 0 {
+							fmt.eprintln("failed to render rect: ", SDL.GetErrorString())
+							return
+						}
+					}
+
+					for line in buffer.lines {
+						if dst_rect.y > ctx.window_height {
+							break
+						}
+
+						// line number
+
+						line_number_dst_rect := SDL.Rect {
+							x = editor.x + editor.line_number_bar_w - font_code.char_width,
+							y = dst_rect.y,
+							h = font_code.char_height,
+						}
+						line_number_str := fmt.tprintf("%d", line.number)
+						#reverse for lnch in line_number_str {
+							r, ok := font_get_glyph_rect(&ctx, &font_code, lnch)
+							if !ok {
+								fmt.eprintln(
+									"failed to render line number: ",
+									SDL.GetErrorString(),
+								)
+								return
+							}
+
+							line_number_dst_rect.w = r.w
+							line_number_dst_rect.h = r.h
+
+							if SDL.SetTextureColorMod(
+								   font_code.glyph_atlas,
+								   ctx.editor_line_number_color.r,
+								   ctx.editor_line_number_color.g,
+								   ctx.editor_line_number_color.b,
+							   ) !=
+							   0 {
+								fmt.eprintln("failed to set color mod: ", SDL.GetErrorString())
+								return
+							}
+							if SDL.RenderCopy(
+								   ctx.renderer,
+								   font_code.glyph_atlas,
+								   &r,
+								   &line_number_dst_rect,
+							   ) !=
+							   0 {
+								fmt.eprintln(
+									"failed to render copy line number: ",
+									SDL.GetErrorString(),
+								)
+								return
+							}
+
+							line_number_dst_rect.x -= r.w
+						}
+
+						// line
+						for ch in line.runes {
+							r, ok := font_get_glyph_rect(&ctx, &font_code, ch)
+							if !ok {
+								fmt.eprintln("failed to render character: ", SDL.GetErrorString())
+								return
+							}
+
+							dst_rect.w = r.w
+							dst_rect.h = r.h
+
+							if SDL.SetTextureColorMod(
+								   font_code.glyph_atlas,
+								   ctx.editor_text_color.r,
+								   ctx.editor_text_color.g,
+								   ctx.editor_text_color.b,
+							   ) !=
+							   0 {
+								fmt.eprintln("failed to set color mod: ", SDL.GetErrorString())
+								return
+							}
+							if SDL.RenderCopy(
+								   ctx.renderer,
+								   font_code.glyph_atlas,
+								   &r,
+								   &dst_rect,
+							   ) !=
+							   0 {
+								fmt.eprintln(
+									"failed to render copy character: ",
+									SDL.GetErrorString(),
+								)
+								return
+							}
+
+							dst_rect.x += r.w
+						}
+
+						dst_rect.x = x
+						dst_rect.y += font_code.char_height
 					}
 				}
 
-				{ 	// buffer
-					line_rect := SDL.Rect {
-						x = top_bar_rect.x + spacing,
-						y = top_bar_rect.h + spacing,
-						h = font_code.char_height,
-					}
+				// cursor
 
-					for line, line_idx in buffer.lines {
-						if line_rect.y > r.h {
-							break
-						}
-						line_rect.w = line.width
+				r := SDL.Rect {
+					x = editor.buffer_x,
+					y = editor.buffer_y + i32(buffer.cursor_line_idx) * font_code.char_height,
+					w = 2,
+					h = font_code.char_height,
+				}
 
-						if SDL.RenderCopy(ctx.renderer, line.texture, nil, &line_rect) != 0 {
-							fmt.eprintln("failed to render editor: ", SDL.GetErrorString())
+				cursor_line := buffer.lines[buffer.cursor_line_idx].runes
+				if len(cursor_line) > 0 {
+					for i in 0 ..< buffer.cursor_char_idx {
+						ch := cursor_line[i]
+						chr, ok := font_get_glyph_rect(&ctx, &font_code, ch)
+						if !ok {
+							fmt.eprintln("failed to get glyph rect: ", SDL.GetErrorString())
 							return
 						}
-
-						line_rect.y += font_code.char_height
+						r.x += chr.w
 					}
+
+				}
+
+				SDL.SetRenderDrawColor(ctx.renderer, expand_values(ctx.editor_text_color))
+				if SDL.RenderDrawRect(ctx.renderer, &r) != 0 {
+					fmt.eprintln("failed to render cursor: ", SDL.GetErrorString())
+					return
 				}
 
 			}
@@ -1127,7 +1279,6 @@ main :: proc() {
 
 			render_duration = time.tick_since(render_start)
 		}
-
 
 		SDL.SetWindowTitle(
 			window,
