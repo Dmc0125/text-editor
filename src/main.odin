@@ -2,7 +2,6 @@ package main
 
 import "base:runtime"
 import "core:c"
-import "core:container/intrusive/list"
 import "core:fmt"
 import "core:math"
 import "core:os"
@@ -24,8 +23,34 @@ DEFAULT_WINDOW_HEIGHT :: 800
 SPACING :: 5
 TOP_BAR_HEIGHT :: 40
 
+fill_rect :: proc(renderer: ^SDL.Renderer, rect: ^SDL.Rect, color: SDL.Color) -> (ok: bool) {
+	if ok = SDL.SetRenderDrawColor(renderer, expand_values(color)) == 0; !ok {
+		return
+	}
+	ok = SDL.RenderFillRect(renderer, rect) == 0
+	return
+}
+
+render_line :: proc(ctx: ^Context, font: ^Font, text: string, rect: SDL.Rect) -> bool {
+	r := rect
+
+	for ch in text {
+		chr := font_get_glyph_rect(ctx, font, ch) or_return
+		r.w = chr.w
+		r.h = chr.h
+
+		if SDL.RenderCopy(ctx.renderer, font.glyph_atlas, &chr, &r) != 0 {
+			return false
+		}
+		r.x += r.w
+	}
+
+	return true
+}
+
 Focus :: enum {
 	FileExplorer,
+	Buffer,
 }
 
 Resizing :: enum {
@@ -33,10 +58,17 @@ Resizing :: enum {
 	FileExplorer,
 }
 
+GlobalKeyLeader :: enum {
+	None,
+	CtrlW,
+}
+
 Context :: struct {
 	renderer:                         ^SDL.Renderer,
 	window_width, window_height:      i32,
 	focus:                            Focus,
+	key_leader:                       GlobalKeyLeader,
+	key_leader_set_at:                time.Time,
 
 	// mouse
 	resizing:                         Resizing,
@@ -82,11 +114,6 @@ font_load :: proc(ctx: ^Context, font: ^Font, path: string, size: int) -> bool {
 
 	font.char_height = i32(TTF.FontHeight(font.font))
 
-	if TTF.GlyphMetrics32(font.font, 'A', nil, nil, nil, nil, &font.char_width) != 0 {
-		return false
-	}
-	font.char_width = i32(f32(font.char_width) * 1.25)
-
 	// default glyphs
 	FIRST_GLYPH :: 32
 	DEFAULT_GLYPHS_COUNT :: 127 - FIRST_GLYPH // 96 glyphs
@@ -100,6 +127,8 @@ font_load :: proc(ctx: ^Context, font: ^Font, path: string, size: int) -> bool {
 		}
 		surfaces[i - FIRST_GLYPH] = surface
 		total_width += surface.w
+
+		font.char_width = max(font.char_width, surface.w)
 	}
 
 	font.glyph_atlas_width = total_width + 20 // total_width + 20 padding in case the font is not monospace
@@ -487,6 +516,8 @@ file_explorer_handle_keydown :: proc(
 			// load buffer
 			node := fe.nodes[focused_i]
 			editor_load_buffer(ctx, editor, &node)
+			editor_layout(ctx, editor, fe)
+			ctx.focus = .Buffer
 		}
 
 		return true
@@ -495,17 +526,13 @@ file_explorer_handle_keydown :: proc(
 	return false
 }
 
-BufferLine :: struct {
-	number: i32,
-	runes:  [dynamic]rune,
-}
-
 Buffer :: struct {
 	name:                             string,
 	name_texture:                     ^SDL.Texture,
 	name_texture_rect:                SDL.Rect,
 	cursor_line_idx, cursor_char_idx: int,
-	lines:                            [dynamic]BufferLine,
+	prev_line_cursor_char_idx:        int,
+	lines:                            [dynamic][dynamic]rune,
 }
 
 buffer_init :: proc(
@@ -542,40 +569,158 @@ buffer_init :: proc(
 
 	// lines
 
-	buffer.lines = make([dynamic]BufferLine)
+	buffer.lines = make([dynamic][dynamic]rune)
 
 	if len(file_data) == 0 {
-		l := BufferLine {
-			runes  = make([dynamic]rune),
-			number = 1,
-		}
+		l := make([dynamic]rune)
 		append(&buffer.lines, l)
 		return true
 	}
 
-	line := BufferLine {
-		runes  = make([dynamic]rune),
-		number = 1,
-	}
+	line := make([dynamic]rune)
 
 	for c in string(file_data) {
 		switch c {
 		case '\n':
-			// append line
 			append(&buffer.lines, line)
-
-			// new line
-			line.number += 1
-			line.runes = make([dynamic]rune)
+			line = make([dynamic]rune)
 		case '\t':
-			append(&line.runes, ' ', ' ')
+			append(&line, ' ', ' ')
 		case:
-			append(&line.runes, c)
+			append(&line, c)
 		}
 	}
 
 	append(&buffer.lines, line)
 	return true
+}
+
+buffer_process_keydown :: proc(event: SDL.KeyboardEvent, editor: ^Editor) -> (render: bool) {
+	buffer := editor.buffers[editor.shown_buffer]
+	defer {
+		if render {
+			editor.buffers[editor.shown_buffer] = buffer
+		}
+	}
+
+	switch editor.mode {
+	case .Insert:
+		#partial switch event.keysym.sym {
+		case .ESCAPE:
+			editor.mode = .Normal
+			render = true
+		case .RETURN:
+			line := &buffer.lines[buffer.cursor_line_idx]
+			new_line: [dynamic]rune
+
+			if buffer.cursor_char_idx < len(line) {
+				new_line = make([dynamic]rune, len(line) - buffer.cursor_char_idx)
+				#reverse for ch, i in line do if i >= buffer.cursor_char_idx {
+					nli := i - buffer.cursor_char_idx
+					new_line[nli] = pop(line)
+				}
+			} else {
+				new_line = make([dynamic]rune)
+			}
+
+			buffer.cursor_line_idx += 1
+			buffer.cursor_char_idx = 0
+
+			inject_at(&buffer.lines, buffer.cursor_line_idx, new_line)
+			render = true
+		case .BACKSPACE:
+			line := &buffer.lines[buffer.cursor_line_idx]
+			if len(line) > 0 {
+				if buffer.cursor_char_idx > 0 {
+					// delete char
+					if buffer.cursor_char_idx == len(line) {
+						pop(line)
+					} else {
+						ordered_remove(line, buffer.cursor_char_idx - 1)
+					}
+					buffer.cursor_char_idx -= 1
+					render = true
+				} else if buffer.cursor_line_idx > 0 {
+					// merge lines
+					buffer.cursor_line_idx -= 1
+					prev_line := &buffer.lines[buffer.cursor_line_idx]
+					buffer.cursor_char_idx = len(prev_line)
+
+					for ch in line {
+						append(prev_line, ch)
+					}
+
+					ordered_remove(&buffer.lines, buffer.cursor_line_idx + 1)
+					render = true
+				}
+			} else if len(buffer.lines) > 0 && buffer.cursor_line_idx > 0 {
+				ordered_remove(&buffer.lines, buffer.cursor_line_idx)
+				buffer.cursor_line_idx -= 1
+				buffer.cursor_char_idx = len(buffer.lines[buffer.cursor_line_idx])
+				render = true
+			}
+		}
+	case .Normal:
+		#partial switch event.keysym.sym {
+		case .h:
+			// left
+			switch {
+			case buffer.cursor_char_idx > 0:
+				buffer.cursor_char_idx -= 1
+				buffer.prev_line_cursor_char_idx = buffer.cursor_char_idx
+				render = true
+			case buffer.cursor_line_idx > 0:
+				buffer.cursor_line_idx -= 1
+				buffer.prev_line_cursor_char_idx = buffer.cursor_char_idx
+				buffer.cursor_char_idx = len(buffer.lines[buffer.cursor_line_idx])
+				render = true
+			}
+		case .l:
+			// right
+			switch {
+			case buffer.cursor_char_idx < len(buffer.lines[buffer.cursor_line_idx]):
+				buffer.cursor_char_idx += 1
+				buffer.prev_line_cursor_char_idx = buffer.cursor_char_idx
+				render = true
+			case buffer.cursor_line_idx < len(buffer.lines) - 1:
+				buffer.cursor_line_idx += 1
+				buffer.prev_line_cursor_char_idx = buffer.cursor_char_idx
+				buffer.cursor_char_idx = 0
+				render = true
+			}
+		case .j:
+			// down
+			if buffer.cursor_line_idx < len(buffer.lines) - 1 {
+				buffer.cursor_line_idx += 1
+				buffer.cursor_char_idx = min(
+					len(buffer.lines[buffer.cursor_line_idx]),
+					buffer.prev_line_cursor_char_idx,
+				)
+				render = true
+			}
+		case .k:
+			// up
+			if buffer.cursor_line_idx > 0 {
+				buffer.cursor_line_idx -= 1
+				buffer.cursor_char_idx = min(
+					len(buffer.lines[buffer.cursor_line_idx]),
+					buffer.prev_line_cursor_char_idx,
+				)
+				render = true
+			}
+		case .i:
+			editor.mode = .Insert
+			editor.prev_key_timestamp = event.timestamp
+			render = true
+		}
+	}
+
+	return
+}
+
+EditorMode :: enum {
+	Normal,
+	Insert,
 }
 
 Editor :: struct {
@@ -586,8 +731,9 @@ Editor :: struct {
 	//
 	buffers:            map[string]Buffer,
 	shown_buffer:       string,
+	mode:               EditorMode,
+	prev_key_timestamp: u32,
 }
-
 
 BUFFER_SPACING :: SPACING * 2
 
@@ -637,7 +783,6 @@ editor_load_buffer :: proc(ctx: ^Context, editor: ^Editor, node: ^FileExplorerNo
 	editor.shown_buffer = node.path
 }
 
-
 process_event :: proc(
 	ctx: ^Context,
 	file_explorer: ^FileExplorer,
@@ -648,10 +793,54 @@ process_event :: proc(
 ) {
 	#partial switch event.type {
 	case .TEXTINPUT:
+		if ctx.focus == .Buffer &&
+		   editor.mode == .Insert &&
+		   editor.prev_key_timestamp != event.text.timestamp {
+			buffer := editor.buffers[editor.shown_buffer]
+			t := event.text.text
+			ch, _ := utf8.decode_rune_in_bytes(t[:])
 
+			line := &buffer.lines[buffer.cursor_line_idx]
+			if len(line) == buffer.cursor_char_idx {
+				append(line, ch)
+			} else {
+				inject_at(line, buffer.cursor_char_idx, ch)
+			}
+
+			buffer.cursor_char_idx += 1
+			editor.buffers[editor.shown_buffer] = buffer
+			render = true
+		}
 	case .KEYDOWN:
-		if ctx.focus == .FileExplorer {
+		// leaders and global keys
+		#partial switch event.key.keysym.sym {
+		case .w:
+			if time.since(ctx.key_leader_set_at) < time.Duration(time.Millisecond * 500) {
+				switch ctx.focus {
+				case .FileExplorer:
+					if editor.shown_buffer != "" {
+						ctx.focus = .Buffer
+					}
+				case .Buffer:
+					ctx.focus = .FileExplorer
+				}
+				render = true
+				return
+			}
+
+			if .LCTRL in event.key.keysym.mod {
+				ctx.key_leader = .CtrlW
+				ctx.key_leader_set_at = time.now()
+				render = true
+				return
+			}
+		}
+
+		switch ctx.focus {
+		case .FileExplorer:
 			render = file_explorer_handle_keydown(ctx, file_explorer, editor, event.key)
+		case .Buffer:
+			render = buffer_process_keydown(event.key, editor)
 		}
 	case .MOUSEBUTTONDOWN:
 		if file_explorer.hover_node_path != "" && file_explorer.shown {
@@ -686,6 +875,8 @@ process_event :: proc(
 			inside_y := mouse_y > editor.buffer_y && mouse_y < max_y
 
 			if inside_x && inside_y {
+				ctx.focus = .Buffer
+
 				editor_y := mouse_y - editor.buffer_y
 				line_idx := int(editor_y / font.char_height)
 
@@ -695,7 +886,7 @@ process_event :: proc(
 				buffer_line := buffer.lines[line_idx]
 				x := editor.buffer_x
 
-				for ch, i in buffer_line.runes {
+				for ch, i in buffer_line {
 					chr, ok := font_get_glyph_rect(ctx, font, ch)
 					if !ok {
 						assert(false)
@@ -713,7 +904,7 @@ process_event :: proc(
 				}
 
 				// not found put cursor at the end of the line
-				buffer.cursor_char_idx = len(buffer_line.runes)
+				buffer.cursor_char_idx = len(buffer_line)
 				editor.buffers[editor.shown_buffer] = buffer
 				render = true
 			}
@@ -724,6 +915,7 @@ process_event :: proc(
 			ctx.window_height = event.window.data2
 
 			file_explorer_layout(ctx, file_explorer)
+			editor_layout(ctx, editor, file_explorer)
 
 			render = true
 		}
@@ -1136,17 +1328,17 @@ main :: proc() {
 						}
 						r := SDL.Rect {
 							x = editor.x + BUFFER_SPACING + editor.line_number_bar_w - 1,
-							y = editor.y,
+							y = editor.y + TOP_BAR_HEIGHT,
 							w = 1,
-							h = editor.h,
 						}
+						r.h = ctx.window_height - r.y
 						if SDL.RenderDrawRect(ctx.renderer, &r) != 0 {
 							fmt.eprintln("failed to render rect: ", SDL.GetErrorString())
 							return
 						}
 					}
 
-					for line in buffer.lines {
+					for line, line_idx in buffer.lines {
 						if dst_rect.y > ctx.window_height {
 							break
 						}
@@ -1158,7 +1350,7 @@ main :: proc() {
 							y = dst_rect.y,
 							h = font_code.char_height,
 						}
-						line_number_str := fmt.tprintf("%d", line.number)
+						line_number_str := fmt.tprintf("%d", line_idx + 1)
 						#reverse for lnch in line_number_str {
 							r, ok := font_get_glyph_rect(&ctx, &font_code, lnch)
 							if !ok {
@@ -1199,8 +1391,10 @@ main :: proc() {
 							line_number_dst_rect.x -= r.w
 						}
 
+						cursor_line := line_idx == buffer.cursor_line_idx
+
 						// line
-						for ch in line.runes {
+						for ch, i in line {
 							r, ok := font_get_glyph_rect(&ctx, &font_code, ch)
 							if !ok {
 								fmt.eprintln("failed to render character: ", SDL.GetErrorString())
@@ -1210,11 +1404,29 @@ main :: proc() {
 							dst_rect.w = r.w
 							dst_rect.h = r.h
 
+							text_color := ctx.editor_text_color
+
+							if cursor_line && i == buffer.cursor_char_idx {
+								// render cursor
+								r := dst_rect
+
+								if editor.mode == .Insert {
+									r.w = 2
+								} else {
+									text_color = ctx.editor_bg_color
+								}
+
+								if !fill_rect(ctx.renderer, &r, ctx.editor_text_color) {
+									fmt.eprintln("failed to render cursor: ", SDL.GetErrorString())
+									return
+								}
+							}
+
 							if SDL.SetTextureColorMod(
 								   font_code.glyph_atlas,
-								   ctx.editor_text_color.r,
-								   ctx.editor_text_color.g,
-								   ctx.editor_text_color.b,
+								   text_color.r,
+								   text_color.g,
+								   text_color.b,
 							   ) !=
 							   0 {
 								fmt.eprintln("failed to set color mod: ", SDL.GetErrorString())
@@ -1237,40 +1449,81 @@ main :: proc() {
 							dst_rect.x += r.w
 						}
 
+						if cursor_line && buffer.cursor_char_idx == len(line) {
+							r := dst_rect
+							r.h = font_code.char_height
+							switch editor.mode {
+							case .Insert:
+								r.w = 2
+							case .Normal:
+								r.w = font_code.char_width
+							}
+
+							if !fill_rect(ctx.renderer, &r, ctx.editor_text_color) {
+								fmt.eprintln(
+									"failed to render cursor at empty line: ",
+									SDL.GetErrorString(),
+								)
+								return
+							}
+						}
+
 						dst_rect.x = x
 						dst_rect.y += font_code.char_height
 					}
 				}
+			}
 
-				// cursor
-
+			{ 	// bottom bar
 				r := SDL.Rect {
-					x = editor.buffer_x,
-					y = editor.buffer_y + i32(buffer.cursor_line_idx) * font_code.char_height,
-					w = 2,
-					h = font_code.char_height,
+					x = 0,
+					w = ctx.window_width,
+					h = font_small.char_height + 10,
 				}
-
-				cursor_line := buffer.lines[buffer.cursor_line_idx].runes
-				if len(cursor_line) > 0 {
-					for i in 0 ..< buffer.cursor_char_idx {
-						ch := cursor_line[i]
-						chr, ok := font_get_glyph_rect(&ctx, &font_code, ch)
-						if !ok {
-							fmt.eprintln("failed to get glyph rect: ", SDL.GetErrorString())
-							return
-						}
-						r.x += chr.w
-					}
-
-				}
-
-				SDL.SetRenderDrawColor(ctx.renderer, expand_values(ctx.editor_text_color))
-				if SDL.RenderDrawRect(ctx.renderer, &r) != 0 {
-					fmt.eprintln("failed to render cursor: ", SDL.GetErrorString())
+				r.y = ctx.window_height - r.h
+				if !fill_rect(ctx.renderer, &r, ctx.file_explorer_bg_color) {
+					fmt.eprintln("failed to render bottom bar: ", SDL.GetErrorString())
 					return
 				}
 
+				// bottom bar border
+				br := r
+				br.h = 1
+				if !fill_rect(ctx.renderer, &br, ctx.separator_color) {
+					fmt.eprintln("failed render bottom bar border: ", SDL.GetErrorString())
+					return
+				}
+
+
+				{ 	// show focus
+					focus_str: string
+					switch ctx.focus {
+					case .FileExplorer:
+						focus_str = "File explorer"
+					case .Buffer:
+						focus_str = "Buffer"
+					}
+					cr := SDL.Rect {
+						x = r.x + SPACING * 2,
+						y = r.y + r.h / 2 - font_small.char_height / 2,
+					}
+					if !render_line(&ctx, &font_small, focus_str, cr) {
+						fmt.eprintln("failed to render focus: ", SDL.GetErrorString())
+						return
+					}
+				}
+
+				{ 	// show editor mode
+					mode_str := fmt.tprintf("Mode: %s", editor.mode)
+					cr := SDL.Rect {
+						x = editor.x + BUFFER_SPACING,
+						y = r.y + r.h / 2 - font_small.char_height / 2,
+					}
+					if !render_line(&ctx, &font_small, mode_str, cr) {
+						fmt.eprintln("filed to render mode: ", SDL.GetErrorString())
+						return
+					}
+				}
 			}
 
 			// render
